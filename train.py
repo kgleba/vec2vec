@@ -23,6 +23,7 @@ from vec2vec.utils.collate import MultiencoderTokenizedDataset, TokenizedCollato
 from vec2vec.utils.eval_utils import EarlyStopper, eval_loop_
 from vec2vec.utils.gan import LeastSquaresGAN, RelativisticGAN, VanillaGAN
 from vec2vec.utils.model_utils import get_sentence_embedding_dimension, load_encoder
+from vec2vec.utils.muon import MuonW
 from vec2vec.utils.utils import *
 from vec2vec.utils.streaming_utils import load_streaming_embeddings, process_batch, process_custom_batch
 from vec2vec.utils.train_utils import rec_loss_fn, trans_loss_fn, vsp_loss_fn, get_grad_norm
@@ -30,29 +31,16 @@ from vec2vec.utils.wandb_logger import Logger
 
 from datasets import load_from_disk
 
-gemma_it_weights = np.load('gemma-9b-it_params.npz')['W_dec']
-gemma_pt_weights = np.load('gemma-9b-pt_params.npz')['W_dec']
+from vec2vec.fmri.data import FmriSplitConfig, load_fmri_train_and_eval_datasets
 
 dotenv.load_dotenv()
 wandb.login(key=os.getenv('WANDB_API_KEY'), force=True)
 
-res = faiss.StandardGpuResources()
+GEMMA_EMBS = ('gemma_it', 'gemma_pt')
+# resolved at import time, before __main__ does os.chdir('vec2vec')
+GEMMA_IT_PATH = os.path.abspath('gemma-9b-it_params.npz')
+GEMMA_PT_PATH = os.path.abspath('gemma-9b-pt_params.npz')
 
-gemma_it_weights_norm = gemma_it_weights / np.linalg.norm(gemma_it_weights, axis=1, keepdims=True)
-gemma_it_quantizer = faiss.IndexFlatIP(gemma_it_weights_norm.shape[1])
-gemma_it_index = faiss.IndexIVFFlat(gemma_it_quantizer, gemma_it_weights.shape[1], int(gemma_it_weights.shape[0] ** 0.5),
-                                 faiss.METRIC_INNER_PRODUCT)
-gemma_it_index.train(gemma_it_weights_norm)
-gemma_it_index.add(gemma_it_weights_norm)
-gemma_it_index = faiss.index_cpu_to_gpu(res, 0, gemma_it_index)
-
-gemma_pt_weights_norm = gemma_pt_weights / np.linalg.norm(gemma_pt_weights, axis=1, keepdims=True)
-gemma_pt_quantizer = faiss.IndexFlatIP(gemma_pt_weights_norm.shape[1])
-gemma_pt_index = faiss.IndexIVFFlat(gemma_pt_quantizer, gemma_pt_weights.shape[1], int(gemma_pt_weights.shape[0] ** 0.5),
-                                 faiss.METRIC_INNER_PRODUCT)
-gemma_pt_index.train(gemma_pt_weights_norm)
-gemma_pt_index.add(gemma_pt_weights_norm)
-gemma_pt_index = faiss.index_cpu_to_gpu(res, 0, gemma_pt_index)
 
 class CustomEmbeddingEncoder:
     def __init__(self, embeddings):
@@ -66,15 +54,105 @@ class CustomEmbeddingEncoder:
         return self.embedding_dim
 
 
-gemma_it_enc = CustomEmbeddingEncoder(gemma_it_weights)
-gemma_pt_enc = CustomEmbeddingEncoder(gemma_pt_weights)
+def _build_gpu_ip_index(weights, res):
+    weights_norm = weights / np.linalg.norm(weights, axis=1, keepdims=True)
+    quantizer = faiss.IndexFlatIP(weights_norm.shape[1])
+    index = faiss.IndexIVFFlat(quantizer, weights.shape[1], int(weights.shape[0] ** 0.5),
+                               faiss.METRIC_INNER_PRODUCT)
+    index.train(weights_norm)
+    index.add(weights_norm)
+    return faiss.index_cpu_to_gpu(res, 0, index)
 
-assert gemma_it_enc.embedding_dim == 3584
-assert gemma_pt_enc.embedding_dim == 3584
+
+def setup_gemma():
+    """Load gemma-9b it/pt decoder weights and build GPU FAISS indices. Only used in gemma mode."""
+    it_weights = np.load(GEMMA_IT_PATH)['W_dec']
+    pt_weights = np.load(GEMMA_PT_PATH)['W_dec']
+    res = faiss.StandardGpuResources()  # kept on the namespace so the GPU resources stay alive
+    gemma = SimpleNamespace(
+        it_weights=it_weights,
+        pt_weights=pt_weights,
+        res=res,
+        it_index=_build_gpu_ip_index(it_weights, res),
+        pt_index=_build_gpu_ip_index(pt_weights, res),
+        encs={
+            'gemma_it': CustomEmbeddingEncoder(it_weights),
+            'gemma_pt': CustomEmbeddingEncoder(pt_weights),
+        },
+    )
+    assert gemma.encs['gemma_it'].embedding_dim == 3584
+    assert gemma.encs['gemma_pt'].embedding_dim == 3584
+    return gemma
+
+
+def _split_muon_params(model: torch.nn.Module):
+    matrix_params = []
+    scalar_vector_params = []
+    for _, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if p.ndim >= 2:
+            matrix_params.append(p)
+        else:
+            scalar_vector_params.append(p)
+    return matrix_params, scalar_vector_params
+
+
+def build_generator_optimizers(cfg, translator):
+    opt_name = str(getattr(cfg, "optimizer", "adam")).lower()
+    if opt_name == "adam":
+        return [torch.optim.Adam(translator.parameters(), lr=cfg.lr, fused=False, betas=(0.5, 0.999))]
+    if opt_name == "adamw":
+        return [torch.optim.AdamW(
+            translator.parameters(),
+            lr=cfg.lr,
+            betas=tuple(getattr(cfg, "adamw_betas", (0.9, 0.999))),
+            eps=float(getattr(cfg, "adamw_eps", 1e-8)),
+            weight_decay=float(getattr(cfg, "weight_decay", 0.01)),
+        )]
+    if opt_name in ("muon", "muonw"):
+        matrix_params, scalar_vector_params = _split_muon_params(translator)
+        optimizers = []
+        if len(matrix_params) > 0:
+            if hasattr(torch.optim, "Muon"):
+                optimizers.append(
+                    torch.optim.Muon(
+                        matrix_params,
+                        lr=cfg.lr,
+                        momentum=float(getattr(cfg, "muon_beta", 0.95)),
+                        weight_decay=float(getattr(cfg, "weight_decay", 0.01)),
+                        ns_steps=int(getattr(cfg, "muon_ns_steps", 5)),
+                    )
+                )
+            else:
+                optimizers.append(
+                    MuonW(
+                        matrix_params,
+                        lr=cfg.lr,
+                        weight_decay=float(getattr(cfg, "weight_decay", 0.01)),
+                        muon_beta=float(getattr(cfg, "muon_beta", 0.95)),
+                        adamw_betas=tuple(getattr(cfg, "adamw_betas", (0.9, 0.95))),
+                        adamw_eps=float(getattr(cfg, "adamw_eps", 1e-8)),
+                        ns_steps=int(getattr(cfg, "muon_ns_steps", 5)),
+                    )
+                )
+        if len(scalar_vector_params) > 0:
+            # Best practice with Muon: keep biases/norm/scalars on AdamW (usually no WD).
+            optimizers.append(
+                torch.optim.AdamW(
+                    scalar_vector_params,
+                    lr=float(getattr(cfg, "muon_adamw_lr", cfg.lr)),
+                    betas=tuple(getattr(cfg, "adamw_betas", (0.9, 0.95))),
+                    eps=float(getattr(cfg, "adamw_eps", 1e-8)),
+                    weight_decay=float(getattr(cfg, "muon_adamw_weight_decay", 0.0)),
+                )
+            )
+        return optimizers
+    raise ValueError(f"Unknown optimizer: {opt_name}. Expected one of: adam, adamw, muonw")
 
 
 def training_loop_(
-    save_dir, accelerator, gan, sup_gan, latent_gan, similarity_gan, translator, sup_dataloader, sup_iter, unsup_dataloader, sup_encs, unsup_enc, cfg, opt, scheduler, logger=None, max_num_batches=None, epoch: int | None = None
+    save_dir, accelerator, gan, sup_gan, latent_gan, similarity_gan, translator, sup_dataloader, sup_iter, unsup_dataloader, sup_encs, unsup_enc, cfg, gen_optimizers, gen_schedulers, logger=None, max_num_batches=None, epoch: int | None = None, gemma=None
 ):
     device = accelerator.device
     import logging
@@ -110,34 +188,55 @@ def training_loop_(
             print(f"Early stopping at {i} batches")
             break
         with accelerator.accumulate(translator), accelerator.autocast():
-            # assert len(set(sup_batch.keys()).intersection(unsup_batch.keys())) == 0
-            ins = {
-                **process_custom_batch(sup_batch, sup_encs, cfg.normalize_embeddings, device),
-                **process_custom_batch(unsup_batch, unsup_enc, cfg.normalize_embeddings, device)
-            }
+            if str(cfg.dataset).startswith("fmri"):
+                assert len(set(sup_batch.keys()).intersection(unsup_batch.keys())) == 0
+                ins = {}
+                for k, v in {**sup_batch, **unsup_batch}.items():
+                    if not torch.is_tensor(v):
+                        raise ValueError(f"Expected tensor batch value for key={k}")
+                    vv = v.to(device=device, dtype=torch.float32)
+                    if cfg.normalize_embeddings:
+                        vv = vv / (vv.norm(p=2, dim=1, keepdim=True) + 1e-12)
+                    ins[k] = vv
+            elif gemma is not None:
+                ins = {
+                    **process_custom_batch(sup_batch, sup_encs, cfg.normalize_embeddings, device),
+                    **process_custom_batch(unsup_batch, unsup_enc, cfg.normalize_embeddings, device)
+                }
+            else:
+                assert len(set(sup_batch.keys()).intersection(unsup_batch.keys())) == 0
+                ins = {
+                    **process_batch(sup_batch, sup_encs, cfg.normalize_embeddings, device),
+                    **process_batch(unsup_batch, unsup_enc, cfg.normalize_embeddings, device),
+                }
 
             recons, translations, reps = translator(
                 ins, noise_level=cfg.noise_level, include_reps=True
             )
             
             # assess translation quality (cosine similarity search in the other vector space)
-            gemma_pt_translated = translations['gemma_pt']['gemma_it']
-            gemma_pt_translated_norm = gemma_pt_translated / torch.norm(gemma_pt_translated, dim=1, keepdim=True)
-            gemma_pt_translated_norm = gemma_pt_translated_norm.detach().cpu()
+            gemma_metrics = {}
+            if gemma is not None:
+                gemma_pt_translated = translations['gemma_pt']['gemma_it']
+                gemma_pt_translated_norm = gemma_pt_translated / torch.norm(gemma_pt_translated, dim=1, keepdim=True)
+                gemma_pt_translated_norm = gemma_pt_translated_norm.detach().cpu()
 
-            gemma_pt_sim, _ = gemma_pt_index.search(gemma_pt_translated_norm, 100)
-            gemma_pt_avg_cos_sim = np.mean(gemma_pt_sim)
-            gemma_pt_max_cos_sim = np.max(gemma_pt_sim)
-            gemma_pt_avg_relevant_cos_sim = np.mean(gemma_pt_sim[gemma_pt_sim > 0.5])
+                gemma_pt_sim, _ = gemma.pt_index.search(gemma_pt_translated_norm, 100)
 
-            gemma_it_translated = translations['gemma_it']['gemma_pt']
-            gemma_it_translated_norm = gemma_it_translated / torch.norm(gemma_it_translated, dim=1, keepdim=True)
-            gemma_it_translated_norm = gemma_it_translated_norm.detach().cpu()
+                gemma_it_translated = translations['gemma_it']['gemma_pt']
+                gemma_it_translated_norm = gemma_it_translated / torch.norm(gemma_it_translated, dim=1, keepdim=True)
+                gemma_it_translated_norm = gemma_it_translated_norm.detach().cpu()
 
-            gemma_it_sim, _ = gemma_it_index.search(gemma_it_translated_norm, 100)
-            gemma_it_avg_cos_sim = np.mean(gemma_it_sim)
-            gemma_it_max_cos_sim = np.max(gemma_it_sim)
-            gemma_it_avg_relevant_cos_sim = np.mean(gemma_it_sim[gemma_it_sim > 0.5])
+                gemma_it_sim, _ = gemma.it_index.search(gemma_it_translated_norm, 100)
+
+                gemma_metrics = {
+                    "it2pt_avg_cos_sim_train": np.mean(gemma_pt_sim),
+                    "it2pt_max_cos_sim_train": np.max(gemma_pt_sim),
+                    "pt2it_avg_cos_sim_train": np.mean(gemma_it_sim),
+                    "pt2it_max_cos_sim_train": np.max(gemma_it_sim),
+                    "it2pt_avg_relevant_cos_sim_train": np.mean(gemma_pt_sim[gemma_pt_sim > 0.5]),
+                    "pt2it_avg_relevant_cos_sim_train": np.mean(gemma_it_sim[gemma_it_sim > 0.5]),
+                }
 
             # discriminator
             disc_r1_penalty, disc_loss, gen_loss, disc_acc_real, disc_acc_fake, gen_acc = gan.step(
@@ -220,7 +319,8 @@ def training_loop_(
                 + (similarity_gen_loss * cfg.loss_coefficient_similarity_gen)
             )
             exit_on_nan(loss)
-            opt.zero_grad()
+            for optimizer in gen_optimizers:
+                optimizer.zero_grad()
             accelerator.backward(loss)
             accelerator.clip_grad_norm_(translator.parameters(), cfg.max_grad_norm)
             grad_norm_generator = get_grad_norm(translator)
@@ -229,8 +329,10 @@ def training_loop_(
             grad_norm_latent_discriminator = get_grad_norm(latent_gan.discriminator)
             grad_norm_similarity_discriminator = get_grad_norm(similarity_gan.discriminator)
 
-            opt.step()
-            scheduler.step()
+            for optimizer in gen_optimizers:
+                optimizer.step()
+            for scheduler in gen_schedulers:
+                scheduler.step()
 
             metrics = {
                 "disc_loss": disc_loss.item(),
@@ -257,7 +359,7 @@ def training_loop_(
                 "grad_norm_sup_discriminator": grad_norm_sup_discriminator,
                 "grad_norm_latent_discriminator": grad_norm_latent_discriminator,
                 "grad_norm_similarity_discriminator": grad_norm_similarity_discriminator,
-                "learning_rate": opt.param_groups[0]["lr"],
+                "learning_rate": gen_optimizers[0].param_groups[0]["lr"],
                 "disc_acc_real": disc_acc_real,
                 "disc_acc_fake": disc_acc_fake,
                 "latent_disc_acc_real": latent_disc_acc_real,
@@ -269,12 +371,7 @@ def training_loop_(
                 "similarity_disc_acc_real": similarity_disc_acc_real,
                 "similarity_disc_acc_fake": similarity_disc_acc_fake,
                 "similarity_gen_acc": similarity_gen_acc,
-                "it2pt_avg_cos_sim_train": gemma_pt_avg_cos_sim,
-                "it2pt_max_cos_sim_train": gemma_pt_max_cos_sim,
-                "pt2it_avg_cos_sim_train": gemma_it_avg_cos_sim,
-                "pt2it_max_cos_sim_train": gemma_it_max_cos_sim,
-                "it2pt_avg_relevant_cos_sim_train": gemma_pt_avg_relevant_cos_sim,
-                "pt2it_avg_relevant_cos_sim_train": gemma_it_avg_relevant_cos_sim
+                **gemma_metrics,
             }
 
             for metric, value in metrics.items():
@@ -316,8 +413,8 @@ class CustomEmbeddingDataset:
         for batch in self.batches:
             yield batch
 
-def create_custom_datasets(cfg):
-    total_embeddings = min(gemma_it_weights.shape[0], gemma_pt_weights.shape[0])
+def create_custom_datasets(cfg, gemma):
+    total_embeddings = min(gemma.it_weights.shape[0], gemma.pt_weights.shape[0])
     all_indices = np.arange(total_embeddings)
 
     np.random.seed(cfg.val_dataset_seed)
@@ -357,8 +454,11 @@ def main(experiment: str = 'unsupervised'):
     np.random.seed(cfg.seed)
     torch.cuda.manual_seed(cfg.seed)
 
-    # use_val_set = hasattr(cfg, 'val_size')
-    use_val_set = False
+    fmri_mode = str(cfg.dataset).startswith("fmri")
+    gemma_mode = not fmri_mode and {cfg.sup_emb, cfg.unsup_emb} == set(GEMMA_EMBS)
+    # gemma runs currently train without a validation set
+    use_val_set = fmri_mode or (not gemma_mode and hasattr(cfg, 'val_size'))
+    gemma = setup_gemma() if gemma_mode else None
 
     accelerator = accelerate.Accelerator(
         mixed_precision=cfg.mixed_precision if hasattr(cfg, 'mixed_precision') and cfg.mixed_precision != 'no' else None,
@@ -387,19 +487,53 @@ def main(experiment: str = 'unsupervised'):
     print("Running Experiment:", cfg.wandb_name)
 
 
-    # sup_encs = {
-    #     cfg.sup_emb: load_encoder(cfg.sup_emb, mixed_precision=cfg.mixed_precision if hasattr(cfg, 'mixed_precision') else None)
-    # }
-    # encoder_dims = {
-    #     cfg.sup_emb: get_sentence_embedding_dimension(sup_encs[cfg.sup_emb])
-    # }
-    sup_encs = {
-        cfg.sup_emb: gemma_pt_enc
-    }
-    encoder_dims = {
-        cfg.sup_emb: gemma_pt_enc.embedding_dim
-    }
-    translator = load_n_translator(cfg, encoder_dims)
+    if fmri_mode:
+        fmt = getattr(cfg, "fmri_format", "avg" if str(cfg.dataset).endswith("avg") else "trial")
+        split_cfg = FmriSplitConfig(
+            data_dir=getattr(cfg, "fmri_data_dir", "fmri"),
+            fmt=fmt,
+            seed=int(getattr(cfg, "fmri_seed", 42)),
+            train_on_overlap=bool(getattr(cfg, "fmri_train_on_overlap", False)),
+            avg_train_size=int(getattr(cfg, "fmri_overlap_train_size", getattr(cfg, "fmri_avg_train_size", 500))),
+            avg_val_size=int(getattr(cfg, "fmri_overlap_eval_size", getattr(cfg, "fmri_avg_val_size", 500))),
+            avg_eval_size=int(getattr(cfg, "fmri_avg_eval_size", 1000)),
+            trial_train_images=int(
+                getattr(cfg, "fmri_overlap_train_images", getattr(cfg, "fmri_trial_train_images", 500))
+            ),
+            trial_val_images=int(
+                getattr(cfg, "fmri_overlap_eval_images", getattr(cfg, "fmri_trial_val_images", 500))
+            ),
+            trial_eval_images=int(getattr(cfg, "fmri_trial_eval_images", 1000)),
+        )
+        supset, unsupset, val_paired, embed_dim = load_fmri_train_and_eval_datasets(
+            cfg=split_cfg,
+            sup_name=cfg.sup_emb,
+            unsup_name=cfg.unsup_emb,
+            sup_subject=int(getattr(cfg, "fmri_sup_subject", 1)),
+            unsup_subject=int(getattr(cfg, "fmri_unsup_subject", 2)),
+        )
+        valset_paired = val_paired
+
+        sup_encs = {}
+        unsup_enc = {}
+        encoder_dims = {cfg.sup_emb: int(embed_dim), cfg.unsup_emb: int(embed_dim)}
+        translator = load_n_translator(cfg, encoder_dims)
+    elif gemma_mode:
+        sup_encs = {
+            cfg.sup_emb: gemma.encs[cfg.sup_emb]
+        }
+        encoder_dims = {
+            cfg.sup_emb: gemma.encs[cfg.sup_emb].embedding_dim
+        }
+        translator = load_n_translator(cfg, encoder_dims)
+    else:
+        sup_encs = {
+            cfg.sup_emb: load_encoder(cfg.sup_emb, mixed_precision=cfg.mixed_precision if hasattr(cfg, 'mixed_precision') else None)
+        }
+        encoder_dims = {
+            cfg.sup_emb: get_sentence_embedding_dimension(sup_encs[cfg.sup_emb])
+        }
+        translator = load_n_translator(cfg, encoder_dims)
 
     model_save_dir = os.path.join(save_dir, 'model.pt')
     disc_save_dir = os.path.join(save_dir, 'disc.pt')
@@ -409,17 +543,26 @@ def main(experiment: str = 'unsupervised'):
     assert hasattr(cfg, 'unsup_emb')
     assert cfg.sup_emb != cfg.unsup_emb
 
-    unsup_enc = {
-        cfg.unsup_emb: gemma_it_enc
-    }
-    unsup_dim = {
-        cfg.unsup_emb: gemma_it_enc.embedding_dim
-    }
-    translator.add_encoders(unsup_dim, overwrite_embs=[cfg.unsup_emb])
+    if not fmri_mode:
+        if gemma_mode:
+            unsup_enc = {
+                cfg.unsup_emb: gemma.encs[cfg.unsup_emb]
+            }
+            unsup_dim = {
+                cfg.unsup_emb: gemma.encs[cfg.unsup_emb].embedding_dim
+            }
+        else:
+            unsup_enc = {
+                cfg.unsup_emb: load_encoder(cfg.unsup_emb, mixed_precision=cfg.mixed_precision if hasattr(cfg, 'mixed_precision') else None)
+            }
+            unsup_dim = {
+                cfg.unsup_emb: get_sentence_embedding_dimension(unsup_enc[cfg.unsup_emb])
+            }
+        translator.add_encoders(unsup_dim, overwrite_embs=[cfg.unsup_emb])
 
-    assert cfg.unsup_emb not in sup_encs
-    assert cfg.unsup_emb in translator.in_adapters
-    assert cfg.unsup_emb in translator.out_adapters
+        assert cfg.unsup_emb not in sup_encs
+        assert cfg.unsup_emb in translator.in_adapters
+        assert cfg.unsup_emb in translator.out_adapters
 
     cfg.num_params = sum(x.numel() for x in translator.parameters())
     print("Number of parameters:", cfg.num_params)
@@ -434,35 +577,57 @@ def main(experiment: str = 'unsupervised'):
     )
 
     num_workers = min(get_num_proc(), 8)
-    # if cfg.dataset != 'mimic':
-    #     dset = load_streaming_embeddings(cfg.dataset)
-    #     print(f"Using {num_workers} workers and {len(dset)} datapoints")
-# 
-    #     dset_dict = dset.train_test_split(test_size=cfg.val_size, seed=cfg.val_dataset_seed)
-    #     dset = dset_dict["train"]
-    #     valset = dset_dict["test"]
-# 
-    #     assert hasattr(cfg, 'num_points') or hasattr(cfg, 'unsup_points')
-    #     dset = dset.shuffle(seed=cfg.train_dataset_seed)
-    #     if hasattr(cfg, 'num_points'):
-    #         assert cfg.num_points > 0 and cfg.num_points <= len(dset) // 2
-    #         supset = dset.select(range(cfg.num_points))
-    #         unsupset = dset.select(range(cfg.num_points, cfg.num_points * 2))
-    #     elif hasattr(cfg, 'unsup_points'):
-    #         unsupset = dset.select(range(min(cfg.unsup_points, len(dset))))
-    #         supset = dset.select(range(min(cfg.unsup_points, len(dset)), len(dset) - len(unsupset)))
-    # else:
-    #    supset = load_from_disk('data/mimic')['supervised'].shuffle(cfg.train_dataset_seed).select(range(cfg.num_points))
-    #    unsupset = load_from_disk('data/mimic')['unsupervised'].shuffle(cfg.train_dataset_seed).select(range(cfg.num_points))
-    #    valset = load_from_disk('data/mimic')['evaluation'].shuffle(cfg.val_dataset_seed).select(range(cfg.val_size))
-#
-    #    # for each, drop all columns but 'text' using remove_columns
-    #    supset = supset.remove_columns([col for col in supset.column_names if col != 'text'])
-    #    unsupset = unsupset.remove_columns([col for col in unsupset.column_names if col != 'text'])
-    #    valset = valset.remove_columns([col for col in valset.column_names if col != 'text'])
+    if fmri_mode:
+        # Precomputed fMRI datasets were constructed above.
+        pass
+    elif gemma_mode:
+        supset, unsupset, valset = create_custom_datasets(cfg, gemma)
+    elif cfg.dataset != 'mimic':
+        dset = load_streaming_embeddings(cfg.dataset)
+        print(f"Using {num_workers} workers and {len(dset)} datapoints")
+
+        dset_dict = dset.train_test_split(test_size=cfg.val_size, seed=cfg.val_dataset_seed)
+        dset = dset_dict["train"]
+        valset = dset_dict["test"]
 
 
-    supset, unsupset, _ = create_custom_datasets(cfg)
+        assert hasattr(cfg, 'num_points') or hasattr(cfg, 'unsup_points')
+        dset = dset.shuffle(seed=cfg.train_dataset_seed)
+        if hasattr(cfg, 'num_points'):
+            assert cfg.num_points > 0 and cfg.num_points <= len(dset) // 2
+            supset = dset.select(range(cfg.num_points))
+            unsupset = dset.select(range(cfg.num_points, cfg.num_points * 2))
+        elif hasattr(cfg, 'unsup_points'):
+            unsupset = dset.select(range(min(cfg.unsup_points, len(dset))))
+            supset = dset.select(range(min(cfg.unsup_points, len(dset)), len(dset) - len(unsupset)))
+    else:
+        supset = load_from_disk('data/mimic')['supervised'].shuffle(cfg.train_dataset_seed).select(range(cfg.num_points))
+        unsupset = load_from_disk('data/mimic')['unsupervised'].shuffle(cfg.train_dataset_seed).select(range(cfg.num_points))
+        valset = load_from_disk('data/mimic')['evaluation'].shuffle(cfg.val_dataset_seed).select(range(cfg.val_size))
+
+        # for each, drop all columns but 'text' using remove_columns
+        supset = supset.remove_columns([col for col in supset.column_names if col != 'text'])
+        unsupset = unsupset.remove_columns([col for col in unsupset.column_names if col != 'text'])
+        valset = valset.remove_columns([col for col in valset.column_names if col != 'text'])
+        
+
+    if not fmri_mode and not gemma_mode:
+        supset = MultiencoderTokenizedDataset(
+            dataset=supset,
+            encoders=sup_encs,
+            n_embs_per_batch=cfg.n_embs_per_batch,
+            batch_size=cfg.bs,
+            max_length=cfg.max_seq_length,
+            seed=cfg.sampling_seed,
+        )
+        unsupset = MultiencoderTokenizedDataset(
+            dataset=unsupset,
+            encoders=unsup_enc,
+            n_embs_per_batch=1,
+            batch_size=cfg.bs,
+            max_length=cfg.max_seq_length,
+            seed=cfg.sampling_seed,
+        )
 
     sup_dataloader = DataLoader(
         supset,
@@ -471,8 +636,8 @@ def main(experiment: str = 'unsupervised'):
         shuffle=True,
         pin_memory=True,
         prefetch_factor=None,
-        collate_fn=identity_collate,
-        drop_last=True,
+        collate_fn=identity_collate if gemma_mode else TokenizedCollator(),
+        drop_last=cfg.train_drop_last if hasattr(cfg, 'train_drop_last') else not fmri_mode,
     )
     unsup_dataloader = DataLoader(
         unsupset,
@@ -481,25 +646,36 @@ def main(experiment: str = 'unsupervised'):
         shuffle=True,
         pin_memory=True,
         prefetch_factor=None,
-        collate_fn=identity_collate,
-        drop_last=True,
+        collate_fn=identity_collate if gemma_mode else TokenizedCollator(),
+        drop_last=cfg.train_drop_last if hasattr(cfg, 'train_drop_last') else not fmri_mode,
     )
     
-    _, _, valset = create_custom_datasets(cfg)
     if use_val_set:
+        if fmri_mode:
+            valset = valset_paired
+        elif not gemma_mode:
+            valset = MultiencoderTokenizedDataset(
+                dataset=valset,
+                encoders={ **unsup_enc, **sup_encs },
+                n_embs_per_batch=2,
+                batch_size=cfg.val_bs,
+                max_length=cfg.max_seq_length,
+                seed=cfg.sampling_seed,
+            )
+        val_batch_size = min(cfg.val_bs if hasattr(cfg, 'val_bs') else cfg.bs, len(valset))
         valloader = DataLoader(
             valset,
-            batch_size=cfg.val_bs if hasattr(cfg, 'val_bs') else cfg.bs,
+            batch_size=val_batch_size,
             num_workers=num_workers,
             shuffle=False,
             pin_memory=True,
             prefetch_factor=(8 if num_workers > 0 else None),
-            collate_fn=identity_collate,
-            drop_last=True,
+            collate_fn=identity_collate if gemma_mode else TokenizedCollator(),
+            drop_last=gemma_mode,
         )
         valloader = accelerator.prepare(valloader)
 
-    opt = torch.optim.Adam(translator.parameters(), lr=cfg.lr, fused=False, betas=(0.5, 0.999))
+    gen_optimizers = build_generator_optimizers(cfg, translator)
 
     print(f'{translator.in_adapters = }')
     print(f'{translator.out_adapters = }')
@@ -553,7 +729,7 @@ def main(experiment: str = 'unsupervised'):
     ######################################################################################
 
     max_num_epochs = int(np.ceil(cfg.epochs))
-    steps_per_epoch = len(supset) // cfg.bs
+    steps_per_epoch = (len(supset) + cfg.bs - 1) // cfg.bs if fmri_mode else len(supset) // cfg.bs
     total_steps = steps_per_epoch * cfg.epochs / cfg.gradient_accumulation_steps
     warmup_length = (cfg.warmup_length if hasattr(cfg, 'warmup_length') else 100)
 
@@ -565,7 +741,7 @@ def main(experiment: str = 'unsupervised'):
                 return 1
             return 1 - (step - warmup_length) / max(1, total_steps - warmup_length)
 
-    scheduler = LambdaLR(opt, lr_lambda=lr_lambda)
+    gen_schedulers = [LambdaLR(opt_, lr_lambda=lr_lambda) for opt_ in gen_optimizers]
     disc_scheduler = LambdaLR(disc_opt, lr_lambda=lr_lambda)
     sup_disc_scheduler = LambdaLR(sup_disc_opt, lr_lambda=lr_lambda)
     latent_disc_scheduler = LambdaLR(latent_disc_opt, lr_lambda=lr_lambda)
@@ -583,7 +759,11 @@ def main(experiment: str = 'unsupervised'):
     # latent_disc = torch.nn.SyncBatchNorm.convert_sync_batchnorm(latent_disc)
     # similarity_disc = torch.nn.SyncBatchNorm.convert_sync_batchnorm(similarity_disc)
 
-    translator, opt, scheduler = accelerator.prepare(translator, opt, scheduler)
+    prepared = accelerator.prepare(translator, *gen_optimizers, *gen_schedulers)
+    translator = prepared[0]
+    n_gen_opt = len(gen_optimizers)
+    gen_optimizers = list(prepared[1 : 1 + n_gen_opt])
+    gen_schedulers = list(prepared[1 + n_gen_opt : 1 + n_gen_opt + len(gen_schedulers)])
     disc, disc_opt, disc_scheduler = accelerator.prepare(disc, disc_opt, disc_scheduler)
     sup_disc, sup_disc_opt, sup_disc_scheduler = accelerator.prepare(sup_disc, sup_disc_opt, sup_disc_scheduler)
     latent_disc, latent_disc_opt, latent_disc_scheduler = accelerator.prepare(latent_disc, latent_disc_opt, latent_disc_scheduler)
@@ -643,13 +823,16 @@ def main(experiment: str = 'unsupervised'):
         early_stopping = True
     else:
         early_stopping = False
+    eval_every = max(1, int(getattr(cfg, "eval_every", 1)))
 
     for epoch in range(start_epoch, max_num_epochs):
-        if use_val_set:
+        should_eval = use_val_set and (epoch % eval_every == 0)
+        if should_eval:
             with torch.no_grad(), accelerator.autocast():
                 translator.eval()
                 val_res = {}
-                recons, trans, heatmap_dict, _, _, _ = eval_loop_(cfg, translator, {**sup_encs, **unsup_enc}, valloader, device=accelerator.device)
+                encs = None if fmri_mode else {**sup_encs, **unsup_enc}
+                recons, trans, heatmap_dict, _, _, _ = eval_loop_(cfg, translator, encs, valloader, device=accelerator.device)
                 for flag, res in recons.items():
                     for k, v in res.items():
                         if k == 'cos':
@@ -679,7 +862,7 @@ def main(experiment: str = 'unsupervised'):
                     break
                 if early_stopper.counter == 0 and score < early_stopper.opt_val:
                     print(f"Saving model (counter = {early_stopper.counter})... {score} < {early_stopper.opt_val} is the best score so far...")
-                    save_everything(cfg, translator, opt, [gan, sup_gan, latent_gan, similarity_gan], save_dir)
+                    save_everything(cfg, translator, gen_optimizers[0], [gan, sup_gan, latent_gan, similarity_gan], save_dir)
 
         max_num_batches = None
         print(f"Epoch", epoch, "max_num_batches", max_num_batches, "max_num_epochs", max_num_epochs)
@@ -701,11 +884,12 @@ def main(experiment: str = 'unsupervised'):
             sup_encs=sup_encs,
             unsup_enc=unsup_enc,
             cfg=cfg,
-            opt=opt,
-            scheduler=scheduler,
+            gen_optimizers=gen_optimizers,
+            gen_schedulers=gen_schedulers,
             logger=logger,
             max_num_batches=max_num_batches,
-            epoch=epoch
+            epoch=epoch,
+            gemma=gemma,
         )
 
     with open(save_dir + 'config.toml', 'w') as f:
